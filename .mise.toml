@@ -2,5 +2,5 @@
 go = "1.26.0"
 python = "3.14.3"
 pre-commit = "4.5.1"
-direnv = "2.37.1"
+direnv = "2.38.2"
 jq = "1.8.1"
