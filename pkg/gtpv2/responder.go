@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"sync"
 	"time"
 
@@ -200,9 +201,19 @@ func (r *K6GTPv2Responder) NextRequest(timeoutMs int64) *IncomingRequest {
 	// Only this call observes the VU context; the listener itself keeps
 	// living across iterations.
 	vuDone := r.vuDone()
+	// select picks randomly among ready cases, so a closed responder or a
+	// cancelled iteration must win over a queued request explicitly.
+	if r.serveCtx.Err() != nil {
+		return &IncomingRequest{Ok: false, Error: "responder closed"}
+	}
+	select {
+	case <-vuDone:
+		return &IncomingRequest{Ok: false, Error: "iteration cancelled"}
+	default:
+	}
 	select {
 	case req, ok := <-r.requests:
-		if !ok {
+		if !ok || r.serveCtx.Err() != nil {
 			return &IncomingRequest{Ok: false, Error: "responder closed"}
 		}
 		return req
@@ -231,6 +242,9 @@ func (r *K6GTPv2Responder) RespondTo(req *IncomingRequest, resp message.Message)
 	if req == nil || req.senderAddr == nil || req.msg == nil {
 		return errors.New("gtpv2: RespondTo requires a request captured by NextRequest")
 	}
+	if isNilMessage(resp) {
+		return errors.New("gtpv2: RespondTo requires a response message")
+	}
 	return r.conn.RespondTo(req.senderAddr, req.msg, resp)
 }
 
@@ -252,4 +266,12 @@ func (r *K6GTPv2Responder) LocalAddr() string {
 		return ""
 	}
 	return r.conn.LocalAddr().String()
+}
+
+func isNilMessage(m message.Message) bool {
+	if m == nil {
+		return true
+	}
+	v := reflect.ValueOf(m)
+	return v.Kind() == reflect.Pointer && v.IsNil()
 }

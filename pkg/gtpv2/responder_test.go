@@ -207,3 +207,38 @@ func TestResponder_NextRequestReturnsWhenIterationIsCancelled(t *testing.T) {
 		t.Fatal("NextRequest ignored the cancelled VU context")
 	}
 }
+
+func TestResponder_NextRequestDoesNotReturnQueuedRequestAfterClose(t *testing.T) {
+	r, _ := newTestResponder(t, ResponderOptions{Listen: "127.0.0.1:0"})
+	r.requests <- &IncomingRequest{Ok: true}
+	_ = r.Close()
+
+	if req := r.NextRequest(100); req.Ok {
+		t.Fatalf("got %+v, want a closed error", req)
+	}
+}
+
+func TestResponder_NextRequestDoesNotReturnQueuedRequestAfterCancel(t *testing.T) {
+	r, mi := newTestResponder(t, ResponderOptions{Listen: "127.0.0.1:0"})
+	ctx, cancel := context.WithCancel(context.Background())
+	mi.vu.(*modulestest.VU).CtxField = ctx
+	r.requests <- &IncomingRequest{Ok: true}
+	cancel()
+
+	if req := r.NextRequest(100); req.Ok {
+		t.Fatalf("got %+v, want a cancellation error", req)
+	}
+}
+
+func TestResponder_RespondToRejectsNilResponse(t *testing.T) {
+	r, _ := newTestResponder(t, ResponderOptions{Listen: "127.0.0.1:0"})
+	req := &IncomingRequest{Ok: true, msg: message.NewEchoRequest(1), senderAddr: &net.UDPAddr{}}
+
+	if err := r.RespondTo(req, nil); err == nil {
+		t.Error("RespondTo(nil): got nil error")
+	}
+	var typedNil *message.EchoResponse
+	if err := r.RespondTo(req, typedNil); err == nil {
+		t.Error("RespondTo(typed nil): got nil error")
+	}
+}
