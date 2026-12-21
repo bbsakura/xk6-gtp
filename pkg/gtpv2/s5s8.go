@@ -123,11 +123,13 @@ func (c *K6GTPv2Client) sendCreateSessionS5S8(daddr string, options S5S8SgwParam
 	// type; also record it under the advertised one for later lookups.
 	sess.AddTEID(cteidIE.MustInterfaceType(), cteidIE.MustTEID())
 
+	sentAt := time.Now()
 	seq, err := c.Conn.SendMessageTo(message.NewCreateSessionRequest(0, 0, ies...), d)
 	if err != nil {
 		c.Conn.RemoveSession(sess)
 		return nil, seq, fmt.Errorf("send Create Session Request: %w", err)
 	}
+	c.box.markSent(seq, d, sentAt)
 	return sess, seq, nil
 }
 
@@ -188,11 +190,17 @@ func (c *K6GTPv2Client) sendDeleteSessionS5S8(daddr string, options S5S8SgwParam
 			}
 		}
 	}
-	return c.Conn.DeleteSession(
+	sentAt := time.Now()
+	seq, err := c.Conn.DeleteSession(
 		options.CplanePgwIE.Teid,
 		s5Session,
 		ie.NewEPSBearerID(options.Epsbearerid),
 	)
+	if err != nil {
+		return seq, err
+	}
+	c.box.markSent(seq, s5Session.PeerAddr(), sentAt)
+	return seq, nil
 }
 
 func (c *K6GTPv2Client) registerDummyS5S8Session(daddr string, options S5S8SgwParams) (*gtpv2.Session, error) {
@@ -266,7 +274,8 @@ func (c *K6GTPv2Client) sendModifyBearerS5S8(daddr string, options S5S8SgwParams
 		}
 	}
 
-	return c.Conn.ModifyBearer(
+	sentAt := time.Now()
+	seq, err := c.Conn.ModifyBearer(
 		options.CplanePgwIE.Teid,
 		s5Session,
 		ie.NewUserLocationInformationStruct(
@@ -300,6 +309,11 @@ func (c *K6GTPv2Client) sendModifyBearerS5S8(daddr string, options S5S8SgwParams
 		),
 		ie.NewRecovery(0),
 	)
+	if err != nil {
+		return seq, err
+	}
+	c.box.markSent(seq, s5Session.PeerAddr(), sentAt)
+	return seq, nil
 }
 
 func (c *K6GTPv2Client) genS5S8SessionIE(options S5S8SgwParams, cteidIE, uteidIE *ie.IE, localIP string) []*ie.IE {

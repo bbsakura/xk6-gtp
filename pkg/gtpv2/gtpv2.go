@@ -117,6 +117,12 @@ type K6GTPv2Client struct {
 	// serveDone is closed once Serve has returned, i.e. the socket is
 	// released and the local address can be bound again.
 	serveDone chan struct{}
+	// localIfType is the interface type the Conn registers its own TEIDs
+	// under; gtpv2.Conn does not expose it.
+	localIfType uint8
+	// poolKey is set when the client lives in RootModule.dialPool, so Close
+	// can evict it.
+	poolKey string
 
 	// hasConnected tracks whether Connect has ever completed on this Client,
 	// so a subsequent Connect (after Close) can emit reconnect metric rather
@@ -143,7 +149,8 @@ func (c *ModuleInstance) NewK6GTPv2ClientWithConnect(call sobek.ConstructorCall)
 	if err != nil {
 		panic(err)
 	}
-	cli := c.rm.connGetPool(options.Saddr)
+	key := poolKey(c.vu, options.Saddr)
+	cli := c.rm.connGetPool(key)
 	if cli == nil {
 		cli = &K6GTPv2Client{
 			rm:      c.rm,
@@ -154,7 +161,8 @@ func (c *ModuleInstance) NewK6GTPv2ClientWithConnect(call sobek.ConstructorCall)
 		if err != nil {
 			panic(err)
 		}
-		c.rm.connSetPool(options.Saddr, cli)
+		cli.poolKey = key
+		c.rm.connSetPool(key, cli)
 	}
 	rt := c.vu.Runtime()
 	return rt.ToValue(cli).ToObject(rt)
@@ -199,15 +207,33 @@ func (c *K6GTPv2Client) timeoutDuration() time.Duration {
 	return time.Duration(c.timeout) * time.Second
 }
 
-func (c *RootModule) connSetPool(saddr string, gtpv2 *K6GTPv2Client) {
-	c.dialPool.Store(saddr, gtpv2)
+// poolKey scopes pooled clients to one VU: a client is bound to its VU's
+// context, tags and event loop, so it must not be handed to another VU.
+func poolKey(vu modules.VU, saddr string) string {
+	var id uint64
+	if vu != nil && vu.State() != nil {
+		id = vu.State().VUID
+	}
+	return fmt.Sprintf("%d|%s", id, saddr)
 }
 
-func (c *RootModule) connGetPool(saddr string) *K6GTPv2Client {
-	if gtpv2, ok := c.dialPool.Load(saddr); ok {
-		return gtpv2.(*K6GTPv2Client)
+func (c *RootModule) connSetPool(key string, cli *K6GTPv2Client) {
+	c.dialPool.Store(key, cli)
+}
+
+// connGetPool returns the pooled client for key, evicting one whose
+// connection has gone away.
+func (c *RootModule) connGetPool(key string) *K6GTPv2Client {
+	v, ok := c.dialPool.Load(key)
+	if !ok {
+		return nil
 	}
-	return nil
+	cli := v.(*K6GTPv2Client)
+	if cli.Conn == nil {
+		c.dialPool.CompareAndDelete(key, cli)
+		return nil
+	}
+	return cli
 }
 
 func MapToConnectionOptions(m map[string]interface{}) (ConnectionOptions, error) {
@@ -276,6 +302,7 @@ func (c *K6GTPv2Client) Connect(options ConnectionOptions) (bool, error) {
 		return false, fmt.Errorf("gtpv2 listen %s: %w", saddr, err)
 	}
 	box := newResponseBox()
+	box.setRetention(retentionFor(c.timeoutDuration()))
 	setHandlers(conn, box)
 	serveDone := make(chan struct{})
 	go func() {
@@ -283,6 +310,7 @@ func (c *K6GTPv2Client) Connect(options ConnectionOptions) (bool, error) {
 		_ = conn.Serve(c.connCtx)
 	}()
 	c.Conn, c.box, c.serveDone = conn, box, serveDone
+	c.localIfType = uint8(iftype)
 
 	if err := c.echoHandshake(daddr); err != nil {
 		_ = c.shutdown()
@@ -297,10 +325,12 @@ func (c *K6GTPv2Client) Connect(options ConnectionOptions) (bool, error) {
 }
 
 func (c *K6GTPv2Client) echoHandshake(daddr net.Addr) error {
+	sentAt := time.Now()
 	seq, err := c.Conn.EchoRequest(daddr)
 	if err != nil {
 		return err
 	}
+	c.box.markSent(seq, daddr, sentAt)
 	ctx, cancel := context.WithTimeout(c.iterCtx(), dialEchoTimeout)
 	defer cancel()
 	_, err = c.box.wait(ctx, message.MsgTypeEchoResponse, seq)
@@ -309,6 +339,9 @@ func (c *K6GTPv2Client) echoHandshake(daddr net.Addr) error {
 
 func (c *K6GTPv2Client) SetTimeout(timeout int64) {
 	c.timeout = timeout
+	if c.box != nil {
+		c.box.setRetention(retentionFor(c.timeoutDuration()))
+	}
 }
 
 func (c *K6GTPv2Client) SendEchoRequest(daddr string) (uint32, error) {
@@ -321,11 +354,13 @@ func (c *K6GTPv2Client) SendEchoRequest(daddr string) (uint32, error) {
 		c.rm.metrics.pushSendError(c.iterCtx(), c.vu.State(), msgTypeEcho)
 		return 0, fmt.Errorf("resolve destination UDP addr %q: %w", daddr, err)
 	}
+	sentAt := time.Now()
 	seq, err := c.Conn.EchoRequest(d)
 	if err != nil {
 		c.rm.metrics.pushSendError(c.iterCtx(), c.vu.State(), msgTypeEcho)
 		return seq, err
 	}
+	c.box.markSent(seq, d, sentAt)
 	c.rm.metrics.pushRequest(c.iterCtx(), c.vu.State(), msgTypeEcho)
 	return seq, nil
 }
@@ -349,19 +384,22 @@ func (c *K6GTPv2Client) SendCreateSessionRequest(daddr string, ies ...*ie.IE) (*
 	}
 	msg := message.NewCreateSessionRequest(0, 0, ies...)
 	undo := c.registerSenderSession(sess, msg.SenderFTEIDC)
+	sentAt := time.Now()
 	seq, err := c.Conn.SendMessageTo(msg, d)
 	if err != nil {
 		undo()
 		c.rm.metrics.pushSendError(c.iterCtx(), c.vu.State(), msgTypeCreateSession)
 		return nil, seq, err
 	}
+	c.box.markSent(seq, d, sentAt)
 	c.rm.metrics.pushRequest(c.iterCtx(), c.vu.State(), msgTypeCreateSession)
 	return sess, seq, nil
 }
 
 // registerSenderSession registers sess under the TEID of the Sender F-TEID we
 // advertise, which is the TEID the peer puts in its reply header. Returns a
-// func that undoes the registration.
+// func that undoes the registration, putting back any session it displaced
+// by IMSI or by TEID.
 func (c *K6GTPv2Client) registerSenderSession(sess *gtpv2.Session, senderFTEID *ie.IE) func() {
 	if sess == nil || senderFTEID == nil {
 		return func() {}
@@ -370,9 +408,21 @@ func (c *K6GTPv2Client) registerSenderSession(sess *gtpv2.Session, senderFTEID *
 	if err != nil || teid == 0 {
 		return func() {}
 	}
-	c.Conn.RegisterSession(teid, sess)
-	conn := c.Conn
-	return func() { conn.RemoveSession(sess) }
+	conn, localIfType := c.Conn, c.localIfType
+	prevByTEID, _ := conn.GetSessionByTEID(teid, sess.PeerAddr())
+	prevByIMSI, _ := conn.GetSessionByIMSI(sess.IMSI)
+	conn.RegisterSession(teid, sess)
+	return func() {
+		conn.RemoveSession(sess)
+		if prevByTEID != nil {
+			conn.RegisterSession(teid, prevByTEID)
+		}
+		if prevByIMSI != nil {
+			if itei, err := prevByIMSI.GetTEID(localIfType); err == nil {
+				conn.RegisterSession(itei, prevByIMSI)
+			}
+		}
+	}
 }
 
 func (c *K6GTPv2Client) registerRawSession(raddr net.Addr, msg message.Message) func() {
@@ -449,7 +499,7 @@ func (c *K6GTPv2Client) SendRaw(daddr string, msg message.Message) *SendHandle {
 		c.rm.metrics.pushSendError(c.iterCtx(), c.vu.State(), msgTypeTag)
 		return &SendHandle{Error: err.Error()}
 	}
-	c.box.markSent(seq, sentAt)
+	c.box.markSent(seq, d, sentAt)
 	c.rm.metrics.pushRequest(c.iterCtx(), c.vu.State(), msgTypeTag)
 	return &SendHandle{Ok: true, Sequence: seq}
 }
@@ -505,20 +555,26 @@ func (c *K6GTPv2Client) ensureHandler(msgType uint8) {
 // paths share. Elapsed time is measured from SendRaw's dispatch when known.
 func (c *K6GTPv2Client) awaitAndRecord(ctx context.Context, box *responseBox, msgType uint8, seq uint32) *AwaitResult {
 	start := time.Now()
-	msg, err := box.wait(ctx, msgType, seq)
+	r, err := box.await(ctx, msgType, seq)
 	if errors.Is(err, errDuplicateAwait) {
 		return newAwaitError(time.Since(start), err)
 	}
-	if sentAt, ok := box.takeSentAt(seq); ok {
-		start = sentAt
+	if !r.sent.at.IsZero() {
+		start = r.sent.at
 	}
 	elapsed := time.Since(start)
+	// A reply collected after it was buffered is timed at its arrival, so
+	// script delay before the await does not inflate the round trip.
+	rtt := elapsed
+	if err == nil && !r.arrivedAt.IsZero() && r.arrivedAt.After(start) {
+		rtt = r.arrivedAt.Sub(start)
+	}
 	tag := messageTypeTag(msgType)
 	state := c.vu.State()
-	c.rm.metrics.pushDuration(c.iterCtx(), state, tag, elapsed, err != nil)
+	c.rm.metrics.pushDuration(c.iterCtx(), state, tag, rtt, err != nil)
 	switch {
 	case err == nil:
-		cause, causeTag := responseCause(msg)
+		cause, causeTag := responseCause(r.msg)
 		c.rm.metrics.pushResponse(c.iterCtx(), state, tag, causeTag)
 		return newAwaitOK(cause, elapsed)
 	case errors.Is(err, context.DeadlineExceeded):
@@ -550,13 +606,18 @@ func messageTypeTag(t uint8) string {
 		return msgTypeDeleteSession
 	case message.MsgTypeModifyBearerRequest, message.MsgTypeModifyBearerResponse:
 		return msgTypeModifyBearer
+	case message.MsgTypeModifyBearerCommand, message.MsgTypeModifyBearerFailureIndication:
+		return msgTypeModifyBearerCommand
+	case message.MsgTypeDeleteBearerCommand, message.MsgTypeDeleteBearerFailureIndication:
+		return msgTypeDeleteBearerCommand
 	case message.MsgTypeCreateBearerRequest, message.MsgTypeCreateBearerResponse:
 		return msgTypeCreateBearer
 	case message.MsgTypeUpdateBearerRequest, message.MsgTypeUpdateBearerResponse:
 		return msgTypeUpdateBearer
 	case message.MsgTypeDeleteBearerRequest, message.MsgTypeDeleteBearerResponse:
 		return msgTypeDeleteBearer
-	case message.MsgTypeDownlinkDataNotification, message.MsgTypeDownlinkDataNotificationAcknowledge:
+	case message.MsgTypeDownlinkDataNotification, message.MsgTypeDownlinkDataNotificationAcknowledge,
+		message.MsgTypeDownlinkDataNotificationFailureIndication:
 		return msgTypeDownlinkDataNotification
 	default:
 		return causeString(t, true) // reuse the numeric formatter
@@ -731,18 +792,29 @@ func (c *K6GTPv2Client) CheckRecvCreateSessionResponse(seq uint32, imsi string) 
 	if err != nil {
 		return causeRes, nil
 	}
-	if fteidcIE := res.PGWS5S8FTEIDC; fteidcIE != nil {
-		it, err := fteidcIE.InterfaceType()
-		if err != nil {
-			return causeRes, nil
-		}
-		teid, err := fteidcIE.TEID()
-		if err != nil {
-			return causeRes, nil
-		}
-		sess.AddTEID(it, teid)
-	}
+	// S5/S8 responses carry the peer's C-plane F-TEID as PGWS5S8FTEIDC
+	// (instance 1); S11 and others use SenderFTEIDC (instance 0).
+	c.addPeerTEID(sess, res.PGWS5S8FTEIDC)
+	c.addPeerTEID(sess, res.SenderFTEIDC)
 	return causeRes, nil
+}
+
+// addPeerTEID records a peer F-TEID under its advertised interface type. One
+// advertised with our own interface type is ignored so it cannot replace the
+// TEID incoming messages are matched by.
+func (c *K6GTPv2Client) addPeerTEID(sess *gtpv2.Session, fteid *ie.IE) {
+	if fteid == nil {
+		return
+	}
+	it, err := fteid.InterfaceType()
+	if err != nil || it == c.localIfType {
+		return
+	}
+	teid, err := fteid.TEID()
+	if err != nil {
+		return
+	}
+	sess.AddTEID(it, teid)
 }
 
 func (c *K6GTPv2Client) CheckRecvDeleteSessionResponse(seq uint32) (EnumIFCause, error) {
@@ -791,6 +863,10 @@ func (c *K6GTPv2Client) CheckRecvModifyBearerResponse(seq uint32) (EnumIFCause, 
 // after the receive loop has exited, so an immediate Connect can rebind the
 // same source address.
 func (c *K6GTPv2Client) Close() error {
+	if c.poolKey != "" {
+		c.rm.dialPool.CompareAndDelete(c.poolKey, c)
+		c.poolKey = ""
+	}
 	return c.shutdown()
 }
 

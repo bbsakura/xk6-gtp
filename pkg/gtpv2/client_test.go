@@ -230,3 +230,116 @@ func TestClient_TryCreateSessionAppliesCplaneOverrideWithAutoTEID(t *testing.T) 
 		t.Fatalf("TryModifyBearerS5S8 after override: %+v", r)
 	}
 }
+
+func sampleValues(samples chan metrics.SampleContainer, metric, msgType string) []float64 {
+	var vs []float64
+	for {
+		select {
+		case sc := <-samples:
+			for _, s := range sc.GetSamples() {
+				if v, _ := s.Tags.Get(tagMsgType); s.Metric.Name == metric && v == msgType {
+					vs = append(vs, s.Value)
+				}
+			}
+		default:
+			return vs
+		}
+	}
+}
+
+func TestClient_BufferedReplyDurationExcludesScriptDelay(t *testing.T) {
+	pgw := startRefPGW(t)
+	cli, samples := newRunClient(t)
+	if _, err := cli.Connect(ConnectionOptions{Saddr: "127.0.0.1:0", Daddr: pgw, IfTypeName: "IFTypeS5S8SGWGTPC"}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	countSamples(samples, "", "")
+
+	const delay = 300 * time.Millisecond
+	h := cli.SendRaw(pgw, message.NewEchoRequest(0, ie.NewRecovery(0)))
+	if !h.Ok {
+		t.Fatalf("SendRaw: %+v", h)
+	}
+	time.Sleep(delay)
+	r := cli.AwaitMessage(message.MsgTypeEchoResponse, h.Sequence, 1000)
+	if !r.Ok || r.ElapsedMs < float64(delay.Milliseconds()) {
+		t.Fatalf("AwaitMessage: %+v, want ok with elapsed_ms >= %d", r, delay.Milliseconds())
+	}
+	vs := sampleValues(samples, "gtpv2_req_duration", msgTypeEcho)
+	if len(vs) != 1 || vs[0] >= float64(delay.Milliseconds()) {
+		t.Fatalf("req_duration samples: %v, want one round trip under %s", vs, delay)
+	}
+}
+
+func TestClient_FailedRawCreateSessionRestoresDisplacedSession(t *testing.T) {
+	pgw := startRefPGW(t)
+	cli, _ := newRunClient(t)
+	if _, err := cli.Connect(ConnectionOptions{Saddr: "127.0.0.1:0", Daddr: pgw, IfTypeName: "IFTypeS5S8SGWGTPC"}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	p := s5s8Params()
+	if r := cli.TryCreateSessionS5S8(pgw, p); !r.Ok {
+		t.Fatalf("TryCreateSessionS5S8: %+v", r)
+	}
+	established, err := cli.Conn.GetSessionByIMSI(p.Imsi)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cteid := ie.NewFullyQualifiedTEID(gtpv2.IFTypeS5S8SGWGTPC, 0x5678, "127.0.0.1", "")
+	uteid := ie.NewFullyQualifiedTEID(gtpv2.IFTypeS5S8SGWGTPU, 1, "127.0.0.1", "").WithInstance(2)
+	msg := message.NewCreateSessionRequest(0, 0, cli.genS5S8SessionIE(p, cteid, uteid, "127.0.0.1")...)
+	pgwAddr, err := net.ResolveUDPAddr("udp", pgw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	undo := cli.registerRawSession(pgwAddr, msg)
+	undo() // as SendRaw does when the write fails
+
+	if got, err := cli.Conn.GetSessionByIMSI(p.Imsi); err != nil || got != established {
+		t.Fatalf("GetSessionByIMSI after undo: (%p, %v), want the established session %p", got, err, established)
+	}
+	if r := cli.TryModifyBearerS5S8("", p); !r.Ok {
+		t.Fatalf("TryModifyBearerS5S8 after undo: %+v", r)
+	}
+}
+
+func TestClient_CreateSessionResponseStoresSenderFTEID(t *testing.T) {
+	cli, _ := newRunClient(t)
+	cli.localIfType = gtpv2.IFTypeS11MMEGTPC
+	sess := gtpv2.NewSession(&net.UDPAddr{}, &gtpv2.Subscriber{Location: &gtpv2.Location{}})
+
+	cli.addPeerTEID(sess, ie.NewFullyQualifiedTEID(gtpv2.IFTypeS11S4SGWGTPC, 0xbeef, "127.0.0.1", ""))
+	cli.addPeerTEID(sess, ie.NewFullyQualifiedTEID(gtpv2.IFTypeS11MMEGTPC, 0xdead, "127.0.0.1", ""))
+
+	if teid, err := sess.GetTEID(gtpv2.IFTypeS11S4SGWGTPC); err != nil || teid != 0xbeef {
+		t.Errorf("peer TEID: (%#x, %v), want 0xbeef", teid, err)
+	}
+	if _, err := sess.GetTEID(gtpv2.IFTypeS11MMEGTPC); err == nil {
+		t.Error("a peer F-TEID with our own interface type replaced the local TEID")
+	}
+}
+
+func TestClient_PooledClientIsScopedToVUAndEvictedOnClose(t *testing.T) {
+	pgw := startRefPGW(t)
+	cli, _ := newRunClient(t)
+	opts := ConnectionOptions{Saddr: "127.0.0.1:0", Daddr: pgw, IfTypeName: "IFTypeS5S8SGWGTPC"}
+	if _, err := cli.Connect(opts); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	cli.vu.State().VUID = 7
+	key := poolKey(cli.vu, opts.Saddr)
+	cli.poolKey = key
+	cli.rm.connSetPool(key, cli)
+
+	if got := cli.rm.connGetPool(key); got != cli {
+		t.Fatalf("connGetPool: %p, want %p", got, cli)
+	}
+	if other := poolKey(nil, opts.Saddr); other == key {
+		t.Fatalf("pool key %q does not depend on the VU", key)
+	}
+	_ = cli.Close()
+	if got := cli.rm.connGetPool(key); got != nil {
+		t.Fatalf("closed client still pooled: %p", got)
+	}
+}

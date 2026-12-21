@@ -24,6 +24,8 @@ const (
 	msgTypeUpdateBearer             = "update_bearer"
 	msgTypeDeleteBearer             = "delete_bearer"
 	msgTypeDownlinkDataNotification = "downlink_data_notification"
+	msgTypeModifyBearerCommand      = "modify_bearer_command"
+	msgTypeDeleteBearerCommand      = "delete_bearer_command"
 
 	// causeNone marks responses whose message type does not carry a Cause IE
 	// (Echo). Kept distinct from "unknown" (Cause absent or unparseable) so

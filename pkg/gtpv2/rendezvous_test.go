@@ -3,6 +3,7 @@ package gtpv2
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -42,7 +43,7 @@ func TestResponseBox_SecondAwaitIsRejectedAndFirstStillResolves(t *testing.T) {
 		t.Fatalf("second wait: got %v, want errDuplicateAwait", err)
 	}
 
-	box.deliver(message.MsgTypeEchoResponse, message.NewEchoResponse(7))
+	box.deliver(message.MsgTypeEchoResponse, nil, message.NewEchoResponse(7))
 	if err := <-first; err != nil {
 		t.Fatalf("first waiter: %v", err)
 	}
@@ -51,8 +52,8 @@ func TestResponseBox_SecondAwaitIsRejectedAndFirstStillResolves(t *testing.T) {
 func TestResponseBox_DuplicateResponseWhileBufferedKeepsFirst(t *testing.T) {
 	box := newResponseBox()
 	firstMsg := message.NewEchoResponse(3)
-	box.deliver(message.MsgTypeEchoResponse, firstMsg)
-	box.deliver(message.MsgTypeEchoResponse, message.NewEchoResponse(3))
+	box.deliver(message.MsgTypeEchoResponse, nil, firstMsg)
+	box.deliver(message.MsgTypeEchoResponse, nil, message.NewEchoResponse(3))
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -70,8 +71,8 @@ func TestResponseBox_DuplicateResponseAfterWaiterSignalledDoesNotPanic(t *testin
 	done := waitAsync(box, message.MsgTypeEchoResponse, 4, time.Second)
 	waitPending(t, box, message.MsgTypeEchoResponse, 4)
 
-	box.deliver(message.MsgTypeEchoResponse, message.NewEchoResponse(4))
-	box.deliver(message.MsgTypeEchoResponse, message.NewEchoResponse(4))
+	box.deliver(message.MsgTypeEchoResponse, nil, message.NewEchoResponse(4))
+	box.deliver(message.MsgTypeEchoResponse, nil, message.NewEchoResponse(4))
 	if err := <-done; err != nil {
 		t.Fatalf("wait: %v", err)
 	}
@@ -95,9 +96,9 @@ func TestResponseBox_CloseFailsPendingWaitImmediately(t *testing.T) {
 
 func TestResponseBox_ClosedBoxIgnoresLateResponses(t *testing.T) {
 	old := newResponseBox()
-	old.deliver(message.MsgTypeEchoResponse, message.NewEchoResponse(1))
+	old.deliver(message.MsgTypeEchoResponse, nil, message.NewEchoResponse(1))
 	old.close()
-	old.deliver(message.MsgTypeEchoResponse, message.NewEchoResponse(1))
+	old.deliver(message.MsgTypeEchoResponse, nil, message.NewEchoResponse(1))
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -130,14 +131,124 @@ func TestResponseCause_DistinguishesNoCauseFromMissingCause(t *testing.T) {
 
 func TestMessageTypeTag_RequestAndResponseShareTag(t *testing.T) {
 	for req, resp := range map[uint8]uint8{
-		message.MsgTypeEchoRequest:          message.MsgTypeEchoResponse,
-		message.MsgTypeCreateSessionRequest: message.MsgTypeCreateSessionResponse,
-		message.MsgTypeDeleteSessionRequest: message.MsgTypeDeleteSessionResponse,
-		message.MsgTypeModifyBearerRequest:  message.MsgTypeModifyBearerResponse,
-		message.MsgTypeCreateBearerRequest:  message.MsgTypeCreateBearerResponse,
+		message.MsgTypeEchoRequest:              message.MsgTypeEchoResponse,
+		message.MsgTypeCreateSessionRequest:     message.MsgTypeCreateSessionResponse,
+		message.MsgTypeDeleteSessionRequest:     message.MsgTypeDeleteSessionResponse,
+		message.MsgTypeModifyBearerRequest:      message.MsgTypeModifyBearerResponse,
+		message.MsgTypeCreateBearerRequest:      message.MsgTypeCreateBearerResponse,
+		message.MsgTypeModifyBearerCommand:      message.MsgTypeModifyBearerFailureIndication,
+		message.MsgTypeDeleteBearerCommand:      message.MsgTypeDeleteBearerFailureIndication,
+		message.MsgTypeDownlinkDataNotification: message.MsgTypeDownlinkDataNotificationFailureIndication,
 	} {
 		if messageTypeTag(req) != messageTypeTag(resp) {
 			t.Errorf("tag(%d)=%q, tag(%d)=%q", req, messageTypeTag(req), resp, messageTypeTag(resp))
 		}
+	}
+}
+
+func udpAddr(port int) *net.UDPAddr {
+	return &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}
+}
+
+func waitFails(t *testing.T, box *responseBox, msgType uint8, seq uint32) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if msg, err := box.wait(ctx, msgType, seq); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wait: got (%v, %v), want a timeout", msg, err)
+	}
+}
+
+func TestResponseBox_ReplyFromAnotherPeerDoesNotSatisfyWait(t *testing.T) {
+	box := newResponseBox()
+	box.markSent(1, udpAddr(2123), time.Now())
+	done := waitAsync(box, message.MsgTypeEchoResponse, 1, time.Second)
+	waitPending(t, box, message.MsgTypeEchoResponse, 1)
+
+	box.deliver(message.MsgTypeEchoResponse, udpAddr(9999), message.NewEchoResponse(1))
+	box.deliver(message.MsgTypeEchoResponse, udpAddr(2123), message.NewEchoResponse(1))
+	if err := <-done; err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+}
+
+func TestResponseBox_BufferedReplyFromAnotherPeerIsDiscarded(t *testing.T) {
+	box := newResponseBox()
+	sentAt := time.Now()
+	// The reply beats markSent, so it can only be checked when awaited.
+	box.deliver(message.MsgTypeEchoResponse, udpAddr(9999), message.NewEchoResponse(1))
+	box.markSent(1, udpAddr(2123), sentAt)
+
+	waitFails(t, box, message.MsgTypeEchoResponse, 1)
+}
+
+func TestResponseBox_ReplyArrivingBeforeMarkSentIsKept(t *testing.T) {
+	box := newResponseBox()
+	sentAt := time.Now()
+	box.deliver(message.MsgTypeEchoResponse, udpAddr(2123), message.NewEchoResponse(1))
+	box.markSent(1, udpAddr(2123), sentAt)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	r, err := box.await(ctx, message.MsgTypeEchoResponse, 1)
+	if err != nil {
+		t.Fatalf("await: %v", err)
+	}
+	if !r.sent.at.Equal(sentAt) || r.arrivedAt.Before(sentAt) {
+		t.Fatalf("got sent=%v arrived=%v, want arrival after dispatch at %v", r.sent.at, r.arrivedAt, sentAt)
+	}
+}
+
+func TestResponseBox_StaleReplyDoesNotAnswerReusedSequence(t *testing.T) {
+	box := newResponseBox()
+	box.deliver(message.MsgTypeEchoResponse, udpAddr(2123), message.NewEchoResponse(1))
+	box.markSent(1, udpAddr(2123), time.Now().Add(time.Millisecond))
+
+	waitFails(t, box, message.MsgTypeEchoResponse, 1)
+}
+
+func TestResponseBox_UnclaimedRepliesAndDispatchRecordsAreBounded(t *testing.T) {
+	box := newResponseBox()
+	for seq := range uint32(maxRetained + 10) {
+		box.deliver(message.MsgTypeEchoResponse, nil, message.NewEchoResponse(seq))
+		box.markSent(seq+maxRetained*2, nil, time.Now())
+	}
+	box.mu.Lock()
+	defer box.mu.Unlock()
+	if box.buffered > maxRetained || len(box.entries) > maxRetained {
+		t.Errorf("buffered replies: %d (entries %d), want <= %d", box.buffered, len(box.entries), maxRetained)
+	}
+	if len(box.sent) > maxRetained {
+		t.Errorf("dispatch records: %d, want <= %d", len(box.sent), maxRetained)
+	}
+}
+
+func TestResponseBox_ExpiredRepliesAndDispatchRecordsArePruned(t *testing.T) {
+	box := newResponseBox()
+	box.setRetention(time.Minute)
+	old := time.Now().Add(-2 * time.Minute)
+	box.markSent(1, nil, old)
+	box.markSent(2, nil, old)
+	done := waitAsync(box, message.MsgTypeEchoResponse, 2, time.Second)
+	waitPending(t, box, message.MsgTypeEchoResponse, 2)
+	box.deliver(message.MsgTypeEchoResponse, nil, message.NewEchoResponse(3))
+
+	box.mu.Lock()
+	box.entries[sessionKey{MessageType: message.MsgTypeEchoResponse, Sequence: 3}].arrivedAt = old
+	box.lastPrune = time.Time{}
+	box.mu.Unlock()
+	box.markSent(4, nil, time.Now())
+
+	box.mu.Lock()
+	_, kept1 := box.sent[1]
+	_, kept2 := box.sent[2]
+	_, kept3 := box.entries[sessionKey{MessageType: message.MsgTypeEchoResponse, Sequence: 3}]
+	box.mu.Unlock()
+	if kept1 || kept3 || !kept2 {
+		t.Errorf("after prune: sent[1]=%v reply[3]=%v sent[2]=%v, want false false true", kept1, kept3, kept2)
+	}
+	box.deliver(message.MsgTypeEchoResponse, nil, message.NewEchoResponse(2))
+	if err := <-done; err != nil {
+		t.Fatalf("wait: %v", err)
 	}
 }
