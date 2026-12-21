@@ -17,7 +17,7 @@ RUN cp -r k6 $GOPATH/bin/k6
 WORKDIR /go/src/app
 
 USER k6:k6
-FROM gcr.io/distroless/static-debian12
+FROM gcr.io/distroless/static-debian12@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2
 WORKDIR /app
 COPY --from=builder --chown=k6:k6 /go/bin/k6 ./
 COPY --from=builder --chown=k6:k6 /go/src/app ./
