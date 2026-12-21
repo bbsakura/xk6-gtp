@@ -29,13 +29,16 @@ var (
 
 func main() {
 	flag.Parse()
+	os.Exit(run())
+}
 
+func run() int {
 	logger := newLogger(*logFormat, *logLevel).With("component", "refpgw")
 
 	s5cAddr, err := net.ResolveUDPAddr("udp", *s5c+*s5cport)
 	if err != nil {
 		logger.Error("resolve S5-C addr", "error", err)
-		os.Exit(1)
+		return 1
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -48,14 +51,21 @@ func main() {
 	})
 	handlers.AddTo(conn)
 
-	go func() {
-		if err := conn.ListenAndServe(ctx); err != nil && ctx.Err() == nil {
-			logger.Error("serve failed", "error", err)
-		}
-	}()
+	if err := conn.Listen(ctx); err != nil {
+		logger.Error("listen failed", "addr", s5cAddr.String(), "error", err)
+		return 1
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- conn.Serve(ctx) }()
 	logger.Info("started serving C-Plane", "addr", s5cAddr.String())
 
-	reportActiveSubscribers(ctx, logger, conn, *reportEach)
+	go reportActiveSubscribers(ctx, logger, conn, *reportEach)
+
+	if err := <-serveErr; err != nil && ctx.Err() == nil {
+		logger.Error("serve failed", "error", err)
+		return 1
+	}
+	return 0
 }
 
 func newLogger(format, level string) *slog.Logger {
