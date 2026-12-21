@@ -248,7 +248,7 @@
       },
       "options": {
         "tooltip": {"mode": "multi"},
-        "legend": {"displayMode": "table", "placement": "bottom", "calcs": ["sum"]}
+        "legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]}
       },
       "targets": [
         {
