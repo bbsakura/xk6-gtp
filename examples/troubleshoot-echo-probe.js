@@ -44,8 +44,11 @@ export default function () {
         'no timeout': (res) => !res.timeout,
         'elapsed under 200ms': (res) => res.elapsed_ms < 200,
     });
-}
 
-export function teardown() {
-    if (client) client.close();
+    // teardown() runs in a separate VU that never sees this client, so the
+    // VU that opened the socket closes it after its final iteration.
+    if (exec.scenario.iterationInTest === options.iterations - 1) {
+        client.close();
+        client = null;
+    }
 }

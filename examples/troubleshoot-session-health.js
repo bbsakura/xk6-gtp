@@ -86,8 +86,11 @@ export default function () {
         'dsr accepted': (r) => r.ok && r.cause === CAUSE_REQUEST_ACCEPTED,
         'dsr latency ok': (r) => r.elapsed_ms < BUDGET_DSR_MS,
     });
-}
 
-export function teardown() {
-    if (client) client.close();
+    // teardown() runs in a separate VU that never sees this client, so the
+    // VU that opened the socket closes it after its final iteration.
+    if (exec.scenario.iterationInTest === options.iterations - 1) {
+        client.close();
+        client = null;
+    }
 }
