@@ -246,16 +246,16 @@ func (h *Handlers) handleCreateSessionRequest(c *gtpv2.Conn, sgwAddr net.Addr, m
 	session.AddTEID(gtpv2.IFTypeS5S8PGWGTPC, s5cFTEID.MustTEID())
 	session.AddTEID(gtpv2.IFTypeS5S8PGWGTPU, s5uFTEID.MustTEID())
 
-	if err := c.RespondTo(sgwAddr, csReq, csRsp); err != nil {
-		return err
-	}
-
-	s5pgwTEID, err := session.GetTEID(gtpv2.IFTypeS5S8PGWGTPC)
-	if err != nil {
-		return err
-	}
+	// Register before responding: go-gtp drops a follow-up request whose
+	// TEID is not registered yet, and the peer may send one right away.
+	s5pgwTEID := s5cFTEID.MustTEID()
 	c.RegisterSession(s5pgwTEID, session)
 	if err := session.Activate(); err != nil {
+		c.RemoveSession(session)
+		return err
+	}
+	if err := c.RespondTo(sgwAddr, csReq, csRsp); err != nil {
+		c.RemoveSession(session)
 		return err
 	}
 

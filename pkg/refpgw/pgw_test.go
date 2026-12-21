@@ -204,3 +204,67 @@ func waitUntil(t *testing.T, budget time.Duration, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// TestHandlers_SessionIsRegisteredWhenCreateSessionIsAnswered covers a peer
+// that sends Modify Bearer or Delete Session as soon as it reads the Create
+// Session Response: the PGW's TEID must already be registered by then.
+func TestHandlers_SessionIsRegisteredWhenCreateSessionIsAnswered(t *testing.T) {
+	srvConn := gtpv2.NewConn(&net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}, gtpv2.IFTypeS5S8PGWGTPC, 0)
+	New(Config{Logger: slog.New(slog.NewTextHandler(&syncBuffer{}, nil))}).AddTo(srvConn)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srvConn.Listen(ctx); err != nil {
+		t.Fatalf("server listen: %v", err)
+	}
+	go func() { _ = srvConn.Serve(ctx) }()
+	defer srvConn.Close()
+
+	client, err := net.DialUDP("udp", nil, srvConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	imsi := "123451234567891"
+	req := message.NewCreateSessionRequest(0, 1,
+		ie.NewIMSI(imsi), ie.NewMSISDN(imsi), ie.NewMobileEquipmentIdentity(imsi),
+		ie.NewAccessPointName("apn"), ie.NewServingNetwork("123", "123"),
+		ie.NewRATType(gtpv2.RATTypeEUTRAN),
+		ie.NewFullyQualifiedTEID(gtpv2.IFTypeS5S8SGWGTPC, 0x1111, "127.0.0.1", ""),
+		ie.NewBearerContext(
+			ie.NewEPSBearerID(5),
+			ie.NewFullyQualifiedTEID(gtpv2.IFTypeS5S8SGWGTPU, 0x2222, "127.0.0.1", "").WithInstance(2),
+		),
+	)
+	payload, err := message.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := client.Write(payload); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	rbuf := make([]byte, 1500)
+	n, err := client.Read(rbuf)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	msg, err := message.Parse(rbuf[:n])
+	if err != nil {
+		t.Fatalf("parse response: %v", err)
+	}
+	rsp, ok := msg.(*message.CreateSessionResponse)
+	if !ok || rsp.PGWS5S8FTEIDC == nil {
+		t.Fatalf("unexpected response: %#v", msg)
+	}
+	pgwTEID := rsp.PGWS5S8FTEIDC.MustTEID()
+
+	sess, err := srvConn.GetSessionByTEID(pgwTEID, client.LocalAddr())
+	if err != nil {
+		t.Fatalf("PGW TEID %#x not registered when the response arrived: %v", pgwTEID, err)
+	}
+	if !sess.IsActive() {
+		t.Fatal("session not active when the response arrived")
+	}
+}
