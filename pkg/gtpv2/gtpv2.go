@@ -22,7 +22,10 @@ const version = "v0.0.1"
 // (samples, tags) is invoked from the init context.
 var errRunOnly = errors.New("gtpv2: this operation is only available in the run stage (VU state is nil)")
 
-var errNotConnected = errors.New("gtpv2: client is not connected (call connect first)")
+var (
+	errNotConnected   = errors.New("gtpv2: client is not connected (call connect first)")
+	errReceiveStopped = errors.New("gtpv2: receive loop stopped (call connect to reconnect)")
+)
 
 // dialEchoTimeout matches the liveness check gtpv2.Dial performs.
 const dialEchoTimeout = 3 * time.Second
@@ -185,7 +188,23 @@ func (c *K6GTPv2Client) connReady() error {
 	if c.Conn == nil || c.box == nil {
 		return errNotConnected
 	}
+	if c.serveStopped() {
+		return errReceiveStopped
+	}
 	return nil
+}
+
+// serveStopped reports whether the receive loop of the current Conn exited.
+func (c *K6GTPv2Client) serveStopped() bool {
+	if c.serveDone == nil {
+		return false
+	}
+	select {
+	case <-c.serveDone:
+		return true
+	default:
+		return false
+	}
 }
 
 // iterCtx returns the per-iteration context if the VU is running, otherwise
@@ -229,8 +248,9 @@ func (c *RootModule) connGetPool(key string) *K6GTPv2Client {
 		return nil
 	}
 	cli := v.(*K6GTPv2Client)
-	if cli.Conn == nil {
+	if cli.Conn == nil || cli.serveStopped() {
 		c.dialPool.CompareAndDelete(key, cli)
+		_ = cli.shutdown()
 		return nil
 	}
 	return cli
@@ -262,7 +282,11 @@ func MapToConnectionOptions(m map[string]interface{}) (ConnectionOptions, error)
 
 func (c *K6GTPv2Client) Connect(options ConnectionOptions) (bool, error) {
 	if c.Conn != nil {
-		return true, nil // already connected
+		if !c.serveStopped() {
+			return true, nil // already connected
+		}
+		// The receive loop died on its own; replace the connection.
+		_ = c.shutdown()
 	}
 	if err := c.requireRunState(); err != nil {
 		return false, err
@@ -305,9 +329,17 @@ func (c *K6GTPv2Client) Connect(options ConnectionOptions) (bool, error) {
 	box.setRetention(retentionFor(c.timeoutDuration()))
 	setHandlers(conn, box)
 	serveDone := make(chan struct{})
+	connCtx := c.connCtx
 	go func() {
 		defer close(serveDone)
-		_ = conn.Serve(c.connCtx)
+		err := conn.Serve(connCtx)
+		if connCtx.Err() != nil {
+			return // Close
+		}
+		if err == nil {
+			err = errors.New("socket closed")
+		}
+		box.fail(fmt.Errorf("%w: %w", errReceiveStopped, err))
 	}()
 	c.Conn, c.box, c.serveDone = conn, box, serveDone
 	c.localIfType = uint8(iftype)
@@ -377,13 +409,13 @@ func (c *K6GTPv2Client) SendCreateSessionRequest(daddr string, ies ...*ie.IE) (*
 	}
 	// Same as gtpv2.Conn.CreateSession, but the session is registered before
 	// dispatch so the reply's TEID passes go-gtp's validation.
-	sess, err := c.Conn.ParseCreateSession(d, ies...)
+	sess, err := c.parseCreateSession(d, ies...)
 	if err != nil {
 		c.rm.metrics.pushSendError(c.iterCtx(), c.vu.State(), msgTypeCreateSession)
 		return nil, 0, err
 	}
 	msg := message.NewCreateSessionRequest(0, 0, ies...)
-	undo := c.registerSenderSession(sess, msg.SenderFTEIDC)
+	undo, registered := c.registerSenderSession(sess, msg.SenderFTEIDC)
 	sentAt := time.Now()
 	seq, err := c.Conn.SendMessageTo(msg, d)
 	if err != nil {
@@ -391,7 +423,11 @@ func (c *K6GTPv2Client) SendCreateSessionRequest(daddr string, ies ...*ie.IE) (*
 		c.rm.metrics.pushSendError(c.iterCtx(), c.vu.State(), msgTypeCreateSession)
 		return nil, seq, err
 	}
-	c.box.markSent(seq, d, sentAt)
+	rec := sentRecord{to: d, at: sentAt}
+	if registered {
+		rec.sess = sess
+	}
+	c.box.markSentRecord(seq, rec)
 	c.rm.metrics.pushRequest(c.iterCtx(), c.vu.State(), msgTypeCreateSession)
 	return sess, seq, nil
 }
@@ -400,16 +436,16 @@ func (c *K6GTPv2Client) SendCreateSessionRequest(daddr string, ies ...*ie.IE) (*
 // advertise, which is the TEID the peer puts in its reply header. Returns a
 // func that undoes the registration, putting back any session it displaced
 // by IMSI or by TEID.
-func (c *K6GTPv2Client) registerSenderSession(sess *gtpv2.Session, senderFTEID *ie.IE) func() {
+func (c *K6GTPv2Client) registerSenderSession(sess *gtpv2.Session, senderFTEID *ie.IE) (undo func(), registered bool) {
 	if sess == nil || senderFTEID == nil {
-		return func() {}
+		return func() {}, false
 	}
 	teid, err := senderFTEID.TEID()
 	if err != nil || teid == 0 {
-		return func() {}
+		return func() {}, false
 	}
 	conn, localIfType := c.Conn, c.localIfType
-	prevByTEID, _ := conn.GetSessionByTEID(teid, sess.PeerAddr())
+	prevByTEID := sessionByTEID(conn, teid, sess.PeerAddr())
 	prevByIMSI, _ := conn.GetSessionByIMSI(sess.IMSI)
 	conn.RegisterSession(teid, sess)
 	return func() {
@@ -422,7 +458,29 @@ func (c *K6GTPv2Client) registerSenderSession(sess *gtpv2.Session, senderFTEID *
 				conn.RegisterSession(itei, prevByIMSI)
 			}
 		}
-	}
+	}, true
+}
+
+// sessionByTEID is GetSessionByTEID for a TEID that may only be reserved:
+// NewSenderFTEID reserves it with a nil session, which go-gtp dereferences.
+func sessionByTEID(conn *gtpv2.Conn, teid uint32, peer net.Addr) (sess *gtpv2.Session) {
+	defer func() {
+		if recover() != nil {
+			sess = nil
+		}
+	}()
+	sess, _ = conn.GetSessionByTEID(teid, peer)
+	return sess
+}
+
+// parseCreateSession is gtpv2.Conn.ParseCreateSession without its side
+// effect: go-gtp registers the session on the Conn as soon as it reads an
+// F-TEID of the local interface type, before registerSenderSession could
+// save what it displaces. Parsing on a detached Conn leaves the live session
+// table untouched.
+func (c *K6GTPv2Client) parseCreateSession(raddr net.Addr, ies ...*ie.IE) (*gtpv2.Session, error) {
+	scratch := gtpv2.NewConn(c.Conn.LocalAddr(), c.localIfType, 0)
+	return scratch.ParseCreateSession(raddr, ies...)
 }
 
 func (c *K6GTPv2Client) registerRawSession(raddr net.Addr, msg message.Message) func() {
@@ -436,7 +494,8 @@ func (c *K6GTPv2Client) registerRawSession(raddr net.Addr, msg message.Message) 
 			sess.IMSI = imsi
 		}
 	}
-	return c.registerSenderSession(sess, csr.SenderFTEIDC)
+	undo, _ := c.registerSenderSession(sess, csr.SenderFTEIDC)
+	return undo
 }
 
 func (c *K6GTPv2Client) CheckSendEchoRequestWithReturnResponse(daddr string) (bool, error) {
@@ -764,15 +823,24 @@ func (c *K6GTPv2Client) CheckRecvEchoResponse(seq uint32) (bool, error) {
 	return true, nil
 }
 
-// CheckRecvCreateSessionResponse waits for the response first and only then
-// looks the session up by IMSI: requests that omit the Sender F-TEID have no
-// registered session, but their rejection Cause must still be reported.
+// CheckRecvCreateSessionResponse waits for the response to the Create
+// Session Request with seq and records the peer's TEIDs on the session that
+// request registered. A request that registered none (no Sender F-TEID)
+// still reports its Cause. imsi is unused: the session is found by sequence,
+// since another Create for the same IMSI may have replaced it by then. The
+// parameter is kept for script compatibility.
 func (c *K6GTPv2Client) CheckRecvCreateSessionResponse(seq uint32, imsi string) (EnumIFCause, error) {
 	causeRes := EnumIFCause(0)
 	ctx, cancel := c.recvCtx()
 	defer cancel()
-	res, err := GetMessage[*message.CreateSessionResponse](ctx, c.box, message.MsgTypeCreateSessionResponse, seq)
+	r, err := c.box.await(ctx, message.MsgTypeCreateSessionResponse, seq)
 	if err != nil {
+		c.recordRecvOutcome(msgTypeCreateSession, 0, err)
+		return causeRes, err
+	}
+	res, ok := r.msg.(*message.CreateSessionResponse)
+	if !ok {
+		err := fmt.Errorf("gtpv2: unexpected message type %T for seq=%d", r.msg, seq)
 		c.recordRecvOutcome(msgTypeCreateSession, 0, err)
 		return causeRes, err
 	}
@@ -785,11 +853,8 @@ func (c *K6GTPv2Client) CheckRecvCreateSessionResponse(seq uint32, imsi string) 
 		causeRes = EnumIFCause(cause)
 	}
 	c.recordRecvOutcome(msgTypeCreateSession, causeRes, nil)
-	if c.Conn == nil {
-		return causeRes, nil
-	}
-	sess, err := c.Conn.GetSessionByIMSI(imsi)
-	if err != nil {
+	sess := r.sent.sess
+	if sess == nil {
 		return causeRes, nil
 	}
 	// S5/S8 responses carry the peer's C-plane F-TEID as PGWS5S8FTEIDC
@@ -874,13 +939,18 @@ func (c *K6GTPv2Client) shutdown() error {
 	if c.box != nil {
 		c.box.close()
 	}
+	// Once Serve has returned, cancelling connCtx is what releases the
+	// socket; Conn.Close may already have run and panics if called twice.
+	stopped := c.serveStopped()
 	if c.connCancel != nil {
 		c.connCancel()
 		c.connCancel = nil
 	}
 	var err error
 	if c.Conn != nil {
-		err = c.Conn.Close()
+		if !stopped {
+			err = c.Conn.Close()
+		}
 		c.Conn = nil
 	}
 	if c.serveDone != nil {

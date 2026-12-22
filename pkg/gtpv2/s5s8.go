@@ -112,13 +112,13 @@ func (c *K6GTPv2Client) sendCreateSessionS5S8(daddr string, options S5S8SgwParam
 		return nil, 0, fmt.Errorf("uteidIE is null, unexpected error")
 	}
 	ies := c.genS5S8SessionIE(options, cteidIE, uteidIE, localIP)
-	sess, err := c.Conn.ParseCreateSession(d, ies...)
+	sess, err := c.parseCreateSession(d, ies...)
 	if err != nil {
 		return nil, 0, err
 	}
 	sess.AddTEID(uteidIE.MustInterfaceType(), uteidIE.MustTEID())
 	// Register before dispatch so the reply cannot beat the registration.
-	c.Conn.RegisterSession(cteidIE.MustTEID(), sess)
+	undo, _ := c.registerSenderSession(sess, cteidIE)
 	// RegisterSession records the TEID under the connection's interface
 	// type; also record it under the advertised one for later lookups.
 	sess.AddTEID(cteidIE.MustInterfaceType(), cteidIE.MustTEID())
@@ -126,10 +126,10 @@ func (c *K6GTPv2Client) sendCreateSessionS5S8(daddr string, options S5S8SgwParam
 	sentAt := time.Now()
 	seq, err := c.Conn.SendMessageTo(message.NewCreateSessionRequest(0, 0, ies...), d)
 	if err != nil {
-		c.Conn.RemoveSession(sess)
+		undo()
 		return nil, seq, fmt.Errorf("send Create Session Request: %w", err)
 	}
-	c.box.markSent(seq, d, sentAt)
+	c.box.markSentRecord(seq, sentRecord{to: d, at: sentAt, sess: sess})
 	return sess, seq, nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -341,5 +342,106 @@ func TestClient_PooledClientIsScopedToVUAndEvictedOnClose(t *testing.T) {
 	_ = cli.Close()
 	if got := cli.rm.connGetPool(key); got != nil {
 		t.Fatalf("closed client still pooled: %p", got)
+	}
+}
+
+func TestClient_ReceiveLoopExitFailsWaitsAndConnectReplacesIt(t *testing.T) {
+	pgw := startRefPGW(t)
+	cli, _ := newRunClient(t)
+	opts := ConnectionOptions{Saddr: "127.0.0.1:0", Daddr: pgw, IfTypeName: "IFTypeS5S8SGWGTPC"}
+	if _, err := cli.Connect(opts); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	box := cli.box
+	done := make(chan *AwaitResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done <- cli.awaitAndRecord(ctx, box, message.MsgTypeEchoResponse, 999)
+	}()
+	waitPending(t, box, message.MsgTypeEchoResponse, 999)
+
+	// Closing the gtpv2.Conn behind the client's back stops Serve the way a
+	// socket error would.
+	_ = cli.Conn.Close()
+	select {
+	case r := <-done:
+		if r.Ok || !strings.Contains(r.Error, errReceiveStopped.Error()) {
+			t.Fatalf("pending await: %+v, want errReceiveStopped", r)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pending await not failed when the receive loop stopped")
+	}
+	if r := cli.TryEcho(pgw); r.Ok || r.Error != errReceiveStopped.Error() {
+		t.Fatalf("TryEcho on a stopped loop: %+v", r)
+	}
+
+	if _, err := cli.Connect(opts); err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	if r := cli.TryEcho(pgw); !r.Ok {
+		t.Fatalf("TryEcho after reconnect: %+v", r)
+	}
+}
+
+func TestClient_FailedCreateSessionParseKeepsEstablishedSession(t *testing.T) {
+	pgw := startRefPGW(t)
+	cli, _ := newRunClient(t)
+	if _, err := cli.Connect(ConnectionOptions{Saddr: "127.0.0.1:0", Daddr: pgw, IfTypeName: "IFTypeS5S8SGWGTPC"}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	p := s5s8Params()
+	if r := cli.TryCreateSessionS5S8(pgw, p); !r.Ok {
+		t.Fatalf("TryCreateSessionS5S8: %+v", r)
+	}
+	established, err := cli.Conn.GetSessionByIMSI(p.Imsi)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// go-gtp registers the session on reading the local F-TEID, then fails
+	// on the empty RAT Type that follows it.
+	badRAT := &ie.IE{Type: ie.RATType}
+	_, _, err = cli.SendCreateSessionRequest(pgw,
+		ie.NewIMSI(p.Imsi),
+		ie.NewFullyQualifiedTEID(gtpv2.IFTypeS5S8SGWGTPC, 0x7777, "127.0.0.1", ""),
+		badRAT,
+	)
+	if err == nil {
+		t.Fatal("SendCreateSessionRequest with an empty RAT Type succeeded")
+	}
+	if got, err := cli.Conn.GetSessionByIMSI(p.Imsi); err != nil || got != established {
+		t.Fatalf("GetSessionByIMSI after failed parse: (%p, %v), want %p", got, err, established)
+	}
+}
+
+func TestClient_CreateSessionResponseUpdatesTheSessionThatSentIt(t *testing.T) {
+	pgw := startRefPGW(t)
+	cli, _ := newRunClient(t)
+	if _, err := cli.Connect(ConnectionOptions{Saddr: "127.0.0.1:0", Daddr: pgw, IfTypeName: "IFTypeS5S8SGWGTPC"}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	p := s5s8Params()
+	first, seq1, err := cli.SendCreateSessionRequestS5S8(pgw, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, seq2, err := cli.SendCreateSessionRequestS5S8(pgw, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second Create now owns the IMSI; the first reply must still land
+	// on the first session.
+	if _, err := cli.CheckRecvCreateSessionResponse(seq1, p.Imsi); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.GetTEID(gtpv2.IFTypeS5S8PGWGTPC); err != nil {
+		t.Fatalf("first session has no peer TEID: %v", err)
+	}
+	if _, err := second.GetTEID(gtpv2.IFTypeS5S8PGWGTPC); err == nil {
+		t.Fatal("first reply updated the second session")
+	}
+	if _, err := cli.CheckRecvCreateSessionResponse(seq2, p.Imsi); err != nil {
+		t.Fatal(err)
 	}
 }
