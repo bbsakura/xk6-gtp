@@ -96,7 +96,7 @@ func TestWaitForMessage_HandlerBeforeWaiter(t *testing.T) {
 	if got != msg {
 		t.Fatalf("got %v, want %v", got, msg)
 	}
-	if _, ok := box.entries[sessionKey{MessageType: message.MsgTypeEchoResponse, Sequence: msg.Sequence()}]; ok {
+	if box.slotLocked(sessionKey{MessageType: message.MsgTypeEchoResponse, Sequence: msg.Sequence()}, false) != nil {
 		t.Fatal("expected pending entry to be cleared")
 	}
 }

@@ -27,8 +27,8 @@ func waitPending(t *testing.T, box *responseBox, msgType uint8, seq uint32) {
 	waitFor(t, time.Second, func() bool {
 		box.mu.Lock()
 		defer box.mu.Unlock()
-		e, ok := box.entries[sessionKey{MessageType: msgType, Sequence: seq}]
-		return ok && e.ch != nil
+		sl := box.slotLocked(sessionKey{MessageType: msgType, Sequence: seq}, false)
+		return sl != nil && sl.waiter != nil
 	})
 }
 
@@ -215,8 +215,8 @@ func TestResponseBox_UnclaimedRepliesAndDispatchRecordsAreBounded(t *testing.T) 
 	}
 	box.mu.Lock()
 	defer box.mu.Unlock()
-	if box.buffered > maxRetained || len(box.entries) > maxRetained {
-		t.Errorf("buffered replies: %d (entries %d), want <= %d", box.buffered, len(box.entries), maxRetained)
+	if box.buffered > maxRetained || len(box.slots) > maxRetained {
+		t.Errorf("buffered replies: %d (sequences %d), want <= %d", box.buffered, len(box.slots), maxRetained)
 	}
 	if len(box.sent) > maxRetained {
 		t.Errorf("dispatch records: %d, want <= %d", len(box.sent), maxRetained)
@@ -233,22 +233,85 @@ func TestResponseBox_ExpiredRepliesAndDispatchRecordsArePruned(t *testing.T) {
 	waitPending(t, box, message.MsgTypeEchoResponse, 2)
 	box.deliver(message.MsgTypeEchoResponse, nil, message.NewEchoResponse(3))
 
+	key3 := sessionKey{MessageType: message.MsgTypeEchoResponse, Sequence: 3}
 	box.mu.Lock()
-	box.entries[sessionKey{MessageType: message.MsgTypeEchoResponse, Sequence: 3}].arrivedAt = old
+	box.slotLocked(key3, false).candidates[0].arrivedAt = old
 	box.lastPrune = time.Time{}
 	box.mu.Unlock()
 	box.markSent(4, nil, time.Now())
 
 	box.mu.Lock()
 	_, kept1 := box.sent[1]
-	_, kept2 := box.sent[2]
-	_, kept3 := box.entries[sessionKey{MessageType: message.MsgTypeEchoResponse, Sequence: 3}]
+	kept3 := box.slotLocked(key3, false) != nil
 	box.mu.Unlock()
-	if kept1 || kept3 || !kept2 {
-		t.Errorf("after prune: sent[1]=%v reply[3]=%v sent[2]=%v, want false false true", kept1, kept3, kept2)
+	if kept1 || kept3 {
+		t.Errorf("after prune: sent[1]=%v reply[3]=%v, want both dropped", kept1, kept3)
 	}
 	box.deliver(message.MsgTypeEchoResponse, nil, message.NewEchoResponse(2))
 	if err := <-done; err != nil {
 		t.Fatalf("wait: %v", err)
+	}
+}
+
+func TestResponseBox_ReplyFromExpectedPeerIsKeptAlongsideEarlierStray(t *testing.T) {
+	box := newResponseBox()
+	sentAt := time.Now()
+	stray := message.NewEchoResponse(1)
+	valid := message.NewEchoResponse(1)
+	// Both beat markSent, so the expected peer is not known yet.
+	box.deliver(message.MsgTypeEchoResponse, udpAddr(9999), stray)
+	box.deliver(message.MsgTypeEchoResponse, udpAddr(2123), valid)
+	box.markSent(1, udpAddr(2123), sentAt)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, err := box.wait(ctx, message.MsgTypeEchoResponse, 1)
+	if err != nil || got != valid {
+		t.Fatalf("wait: got (%p, %v), want the reply from the expected peer %p", got, err, valid)
+	}
+}
+
+func TestResponseBox_CapDoesNotEvictDispatchRecordOfPendingWait(t *testing.T) {
+	box := newResponseBox()
+	sentAt := time.Now()
+	box.markSent(1, udpAddr(2123), sentAt)
+	type result struct {
+		r   reply
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		r, err := box.await(ctx, message.MsgTypeEchoResponse, 1)
+		done <- result{r, err}
+	}()
+	waitPending(t, box, message.MsgTypeEchoResponse, 1)
+	for seq := range uint32(maxRetained + 5) {
+		box.markSent(seq+2, udpAddr(2123), time.Now())
+	}
+
+	box.deliver(message.MsgTypeEchoResponse, udpAddr(9999), message.NewEchoResponse(1))
+	box.deliver(message.MsgTypeEchoResponse, udpAddr(2123), message.NewEchoResponse(1))
+	res := <-done
+	if res.err != nil || !res.r.sent.at.Equal(sentAt) {
+		t.Fatalf("await: got (sent=%v, %v), want the reply timed from %v", res.r.sent.at, res.err, sentAt)
+	}
+}
+
+func TestResponseBox_FailReportsCauseToPendingAndLaterWaits(t *testing.T) {
+	box := newResponseBox()
+	cause := errors.New("read failed")
+	done := waitAsync(box, message.MsgTypeEchoResponse, 1, time.Second)
+	waitPending(t, box, message.MsgTypeEchoResponse, 1)
+
+	box.fail(cause)
+	if err := <-done; !errors.Is(err, cause) {
+		t.Fatalf("pending wait: got %v, want %v", err, cause)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := box.wait(ctx, message.MsgTypeEchoResponse, 2); !errors.Is(err, cause) {
+		t.Fatalf("later wait: got %v, want %v", err, cause)
 	}
 }
